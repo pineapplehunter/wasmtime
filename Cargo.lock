@@ -5097,6 +5097,14 @@ name = "wasmtime-internal-wmemcheck"
 version = "51.0.1"
 
 [[package]]
+name = "wasmtime-lib"
+version = "51.0.1"
+dependencies = [
+ "anyhow",
+ "wasmtime",
+]
+
+[[package]]
 name = "wasmtime-publish"
 version = "0.0.0"
 dependencies = [
