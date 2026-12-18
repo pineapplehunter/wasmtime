@@ -969,6 +969,7 @@ fn is_inlining_function(key: FuncKey) -> bool {
         FuncKey::ArrayToWasmTrampoline(..)
         | FuncKey::WasmToArrayTrampoline(..)
         | FuncKey::WasmToBuiltinTrampoline(..)
+        | FuncKey::SmallMemoryTrampoline(..)
         | FuncKey::PatchableToBuiltinTrampoline(..)
         | FuncKey::ModuleStartup(..) => false,
         FuncKey::ComponentTrampoline(..) | FuncKey::ResourceDropTrampoline => false,
@@ -1008,6 +1009,9 @@ fn compile_required_builtins<'a>(
                 FuncKey::WasmToBuiltinTrampoline(builtin) => {
                     format!("wasmtime_builtin_{}", builtin.name())
                 }
+                FuncKey::SmallMemoryTrampoline(builtin) => {
+                    format!("wasmtime_small_{}", builtin.name())
+                }
                 FuncKey::PatchableToBuiltinTrampoline(builtin) => {
                     format!("wasmtime_patchable_builtin_{}", builtin.name())
                 }
@@ -1033,9 +1037,12 @@ fn compile_required_builtins<'a>(
     for output in raw_outputs.iter() {
         for reloc in compiler.compiled_function_relocation_targets(&*output.function.code) {
             match reloc {
-                FuncKey::WasmToBuiltinTrampoline(builtin)
-                | FuncKey::PatchableToBuiltinTrampoline(builtin) => {
-                    if builtins.insert(builtin) {
+                FuncKey::WasmToBuiltinTrampoline(_)
+                | FuncKey::SmallMemoryTrampoline(_)
+                | FuncKey::PatchableToBuiltinTrampoline(_) => {
+                    // The same builtin can be used both by a checked linear-memory
+                    // operation and by an unrelated operation such as memory.init.
+                    if builtins.insert(reloc) {
                         new_inputs.push(compile_builtin(reloc));
                     }
                 }

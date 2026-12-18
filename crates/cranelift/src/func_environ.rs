@@ -94,6 +94,8 @@ pub(crate) struct BuiltinFunctions {
     types: BuiltinFunctionSignatures,
 
     builtins: [Option<ir::FuncRef>; BuiltinFunctionIndex::len() as usize],
+    small_copy: Option<ir::FuncRef>,
+    small_fill: Option<ir::FuncRef>,
     breakpoint_trampoline: Option<ir::FuncRef>,
 }
 
@@ -102,6 +104,8 @@ impl BuiltinFunctions {
         Self {
             types: BuiltinFunctionSignatures::new(compiler),
             builtins: [None; BuiltinFunctionIndex::len() as usize],
+            small_copy: None,
+            small_fill: None,
             breakpoint_trampoline: None,
         }
     }
@@ -111,12 +115,24 @@ impl BuiltinFunctions {
         func: &mut Function,
         builtin: BuiltinFunctionIndex,
     ) -> ir::FuncRef {
-        let cache = &mut self.builtins[builtin.index() as usize];
+        self.load_trampoline(func, FuncKey::WasmToBuiltinTrampoline(builtin))
+    }
+
+    fn load_trampoline(&mut self, func: &mut Function, key: FuncKey) -> ir::FuncRef {
+        let (builtin, cache) = match key {
+            FuncKey::WasmToBuiltinTrampoline(b) => (b, &mut self.builtins[b.index() as usize]),
+            FuncKey::SmallMemoryTrampoline(b) if b == BuiltinFunctionIndex::memory_copy() => {
+                (b, &mut self.small_copy)
+            }
+            FuncKey::SmallMemoryTrampoline(b) if b == BuiltinFunctionIndex::memory_fill() => {
+                (b, &mut self.small_fill)
+            }
+            _ => unreachable!(),
+        };
         if let Some(f) = cache {
             return *f;
         }
         let signature = func.import_signature(self.types.wasm_signature(builtin));
-        let key = FuncKey::WasmToBuiltinTrampoline(builtin);
         let (namespace, index) = key.into_raw_parts();
         let name = ir::ExternalName::User(
             func.declare_imported_user_function(ir::UserExternalName { namespace, index }),
@@ -3905,8 +3921,7 @@ impl FuncEnvironment<'_> {
         // Fast path: a copy whose byte length is a small compile-time constant is
         // expanded inline (see `emit_inline_memcpy`), skipping the libcall's fixed
         // per-call cost (a wasm/host transition and an indirect call) that
-        // dominates tiny copies. Larger or dynamic copies, and all fills, use the
-        // libcall below, whose `memmove` amortizes that cost.
+        // dominates tiny copies. Other copies and all fills use a trampoline.
         //
         // The bound is empirical: measured on aarch64, inline is ~1.7-2.7x faster
         // than the libcall through 128 bytes and ties by 256 (cost grows with the
@@ -3932,18 +3947,54 @@ impl FuncEnvironment<'_> {
         let mut pos = builder.cursor();
         let vmctx = self.vmctx_val(&mut pos);
 
-        // Performs a raw call to the actual libcall, as dictated by the
-        // provided `op`.
-        match op {
-            BulkOp::MemoryCopy { dst, src, len, .. } => {
-                let memory_copy = self.builtin_functions.memory_copy(&mut builder.func);
-                builder.ins().call(memory_copy, &[vmctx, dst, src, len]);
-            }
-            BulkOp::MemoryFill { dst, val, len } => {
-                let memory_fill = self.builtin_functions.memory_fill(&mut builder.func);
-                builder.ins().call(memory_fill, &[vmctx, dst, val, len]);
-            }
-        }
+        // Only raw spans checked by translate_entity_{copy,fill} for the
+        // same non-shared linear memory may use the specialized trampoline.
+        // In particular, memory.init, tables and GC arrays share the host
+        // builtins, but must keep their ordinary trampolines.
+        use target_lexicon::Architecture;
+        let small = self.tunables.cranelift_small_bulk_memory
+            && self.module.memories.len() == 1
+            && !self.module.memories[MemoryIndex::from_u32(0)].shared
+            && matches!(
+                self.isa.triple().architecture,
+                Architecture::X86_64 | Architecture::Aarch64(_)
+            )
+            && self.pointer_type() == I64
+            && self.isa.supports_vector_load_store(ir::types::I8X16);
+        let (builtin, linear, args) = match op {
+            BulkOp::MemoryCopy {
+                dst,
+                src,
+                len,
+                dst_entity,
+                src_entity,
+                ..
+            } => (
+                BuiltinFunctionIndex::memory_copy(),
+                matches!(
+                    (dst_entity, src_entity),
+                    (CheckedEntity::Memory(_), CheckedEntity::Memory(_))
+                ),
+                [vmctx, dst, src, len],
+            ),
+            BulkOp::MemoryFill {
+                dst,
+                val,
+                len,
+                entity,
+            } => (
+                BuiltinFunctionIndex::memory_fill(),
+                matches!(entity, CheckedEntity::Memory(_)),
+                [vmctx, dst, val, len],
+            ),
+        };
+        let key = if small && linear {
+            FuncKey::SmallMemoryTrampoline(builtin)
+        } else {
+            FuncKey::WasmToBuiltinTrampoline(builtin)
+        };
+        let trampoline = self.builtin_functions.load_trampoline(builder.func, key);
+        builder.ins().call(trampoline, &args);
         Ok(())
     }
 
@@ -3985,6 +4036,7 @@ impl FuncEnvironment<'_> {
             CheckedEntity::Memory(_) => self.raw_bulk_memory_operation(
                 builder,
                 BulkOp::MemoryFill {
+                    entity,
                     dst: raw_dst_addr,
                     val,
                     len: len_ptr,
@@ -4043,6 +4095,7 @@ impl FuncEnvironment<'_> {
             return self.raw_bulk_memory_operation(
                 builder,
                 BulkOp::MemoryFill {
+                    entity,
                     dst: dst_elem_addr,
                     val: value,
                     len: copy_byte_len,
@@ -6673,8 +6726,8 @@ enum BulkOp {
     /// carried so that the inline fast path can tag its loads/stores with each
     /// entity's alias region (the per-memory or GC-heap region); otherwise a
     /// region-less inline load could be forwarded a stale value across an
-    /// intervening region-tagged store to the same address. They are unused on
-    /// the libcall path.
+    /// intervening region-tagged store to the same address. They also identify
+    /// linear-memory copies eligible for the specialized trampoline.
     MemoryCopy {
         dst: ir::Value,
         src: ir::Value,
@@ -6691,6 +6744,7 @@ enum BulkOp {
     ///
     /// The `val` field must have type `I32`.
     MemoryFill {
+        entity: CheckedEntity,
         dst: ir::Value,
         val: ir::Value,
         len: ir::Value,

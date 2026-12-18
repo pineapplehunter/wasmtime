@@ -358,7 +358,9 @@ impl Compiler {
         let sigs = BuiltinFunctionSignatures::new(self);
 
         let (builtin_func_index, wasm_sig) = match key {
-            FuncKey::WasmToBuiltinTrampoline(builtin) => (builtin, sigs.wasm_signature(builtin)),
+            FuncKey::WasmToBuiltinTrampoline(builtin) | FuncKey::SmallMemoryTrampoline(builtin) => {
+                (builtin, sigs.wasm_signature(builtin))
+            }
             FuncKey::PatchableToBuiltinTrampoline(builtin) => {
                 let mut sig = sigs.wasm_signature(builtin);
                 // Patchable functions cannot return anything. We
@@ -376,15 +378,22 @@ impl Compiler {
         let (mut builder, block0) = compiler.builder(func);
         let vmctx = builder.block_params(block0)[0];
 
-        // Debug-assert that this is the right kind of vmctx, and then
-        // additionally perform the "routine of the exit trampoline" of saving
-        // fp/pc/etc.
         self.debug_assert_vmctx_kind(
             &mut builder,
             &mut alias_regions,
             vmctx,
             wasmtime_environ::VMCONTEXT_MAGIC,
         );
+
+        let args = builder.block_params(block0).to_vec();
+        if let FuncKey::SmallMemoryTrampoline(builtin) = key {
+            // This trampoline is never inlined. Its two pointers may alias,
+            // and we don't know the identity of the caller's linear memory.
+            let region = alias_regions.public_memory_region(builder.func);
+            small_memory_fast_path(&mut builder, region, builtin, &args);
+        }
+
+        // Only save exit state when actually leaving Wasm.
         let vm_store_context = alias_regions
             .vmctx()
             .store_context()
@@ -398,7 +407,6 @@ impl Compiler {
 
         // Now it's time to delegate to the actual builtin. Forward all our own
         // arguments to the libcall itself.
-        let args = builder.block_params(block0).to_vec();
         let call = self.call_builtin(
             &mut builder,
             &mut alias_regions,
@@ -482,6 +490,85 @@ impl Compiler {
             needs_gc_heap: func_env.needs_gc_heap(),
         })
     }
+}
+
+/// Return directly for small operations, leaving the builder in the ordinary
+/// host-exit block for larger ones. The caller has checked the entire spans,
+/// including the zero-length case, and passed native pointers and a byte count.
+fn small_memory_fast_path(
+    b: &mut FunctionBuilder<'_>,
+    region: ir::AliasRegion,
+    builtin: BuiltinFunctionIndex,
+    args: &[Value],
+) {
+    use ir::types::{I8, I8X16, I64};
+    let [_, dst, src_or_val, len] = *args else {
+        unreachable!()
+    };
+    let fast = b.create_block();
+    let slow = b.create_block();
+    let large = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, 256);
+    b.ins().brif(large, slow, &[], fast, &[]);
+    b.seal_block(slow);
+    b.seal_block(fast);
+    b.switch_to_block(fast);
+
+    let backwards = if builtin == BuiltinFunctionIndex::memory_copy() {
+        Some(b.ins().icmp(IntCC::UnsignedGreaterThan, dst, src_or_val))
+    } else {
+        assert_eq!(builtin, BuiltinFunctionIndex::memory_fill());
+        None
+    };
+    // Both accesses can be unaligned, including at the very end of memory.
+    let flags = MemFlagsData::new()
+        .with_notrap()
+        .with_alias_region(Some(region));
+    let zero = b.ins().iconst(I64, 0);
+    let mut left = len;
+    for ty in [I8X16, I8] {
+        let width = b.ins().iconst(I64, i64::from(ty.bytes()));
+        let check = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+        b.ins().jump(check, &[left.into()]);
+        b.switch_to_block(check);
+        left = b.append_block_param(check, I64);
+        let enough = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, left, width);
+        b.ins().brif(enough, body, &[], done, &[]);
+        b.seal_block(body);
+        b.seal_block(done);
+
+        b.switch_to_block(body);
+        // On a mispredicted loop test, don't wrap the remaining count or
+        // speculatively access a partial chunk. No access when len == 0.
+        let step = b.ins().select_spectre_guard(enough, width, zero);
+        let next = b.ins().isub(left, step);
+        // Forward: consume [len-left, len-next). Backward: consume [next,
+        // left). Load the whole chunk before storing, even for overlap < 16.
+        let forward = b.ins().isub(len, left);
+        let (offset, value) = if let Some(backwards) = backwards {
+            let offset = b.ins().select(backwards, next, forward);
+            let src = b.ins().iadd(src_or_val, offset);
+            let src = b.ins().select_spectre_guard(enough, src, zero);
+            (offset, b.ins().load(ty, flags, src, 0))
+        } else {
+            let byte = b.ins().ireduce(I8, src_or_val);
+            let value = if ty == I8 {
+                byte
+            } else {
+                b.ins().splat(ty, byte)
+            };
+            (forward, value)
+        };
+        let addr = b.ins().iadd(dst, offset);
+        let addr = b.ins().select_spectre_guard(enough, addr, zero);
+        b.ins().store(flags, value, addr, 0);
+        b.ins().jump(check, &[next.into()]);
+        b.seal_block(check);
+        b.switch_to_block(done);
+    }
+    b.ins().return_(&[]);
+    b.switch_to_block(slow);
 }
 
 fn box_dyn_any_compiled_function(f: CompiledFunction) -> Box<dyn Any + Send + Sync> {
@@ -676,9 +763,9 @@ impl wasmtime_environ::Compiler for Compiler {
                 panic!("use `compile_function` instead")
             }
 
-            FuncKey::WasmToBuiltinTrampoline(..) | FuncKey::PatchableToBuiltinTrampoline(_) => {
-                self.compile_wasm_to_builtin(key, symbol)
-            }
+            FuncKey::WasmToBuiltinTrampoline(..)
+            | FuncKey::SmallMemoryTrampoline(_)
+            | FuncKey::PatchableToBuiltinTrampoline(_) => self.compile_wasm_to_builtin(key, symbol),
 
             FuncKey::PulleyHostCall(_) => unreachable!(),
 

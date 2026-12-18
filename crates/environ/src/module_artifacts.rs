@@ -551,6 +551,7 @@ impl CompiledFunctionsTable {
             | FuncKeyKind::PulleyHostCall => true,
 
             FuncKeyKind::ArrayToWasmTrampoline
+            | FuncKeyKind::SmallMemoryTrampoline
             | FuncKeyKind::WasmToBuiltinTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
             | FuncKeyKind::ModuleStartup => false,
@@ -570,6 +571,7 @@ impl CompiledFunctionsTable {
             FuncKeyKind::DefinedWasmFunction => true,
             FuncKeyKind::ArrayToWasmTrampoline
             | FuncKeyKind::WasmToArrayTrampoline
+            | FuncKeyKind::SmallMemoryTrampoline
             | FuncKeyKind::WasmToBuiltinTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
             | FuncKeyKind::PulleyHostCall

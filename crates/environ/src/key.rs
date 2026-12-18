@@ -50,6 +50,9 @@ pub enum FuncKeyKind {
     /// Initialization function for a module, such as initializing "complicated"
     /// globals and passive element segments.
     ModuleStartup = FuncKey::new_kind(0b1001),
+
+    /// A checked linear-memory operation with a small-size fast path.
+    SmallMemoryTrampoline = FuncKey::new_kind(0b1010),
 }
 
 impl From<FuncKeyKind> for u32 {
@@ -78,6 +81,7 @@ impl FuncKeyKind {
             }
             x if x == Self::PulleyHostCall.into() => Self::PulleyHostCall,
             x if x == Self::ModuleStartup.into() => Self::ModuleStartup,
+            x if x == Self::SmallMemoryTrampoline.into() => Self::SmallMemoryTrampoline,
 
             #[cfg(feature = "component-model")]
             x if x == Self::ComponentTrampoline.into() => Self::ComponentTrampoline,
@@ -135,6 +139,7 @@ impl FuncKeyNamespace {
             | FuncKeyKind::ModuleStartup => Self(raw),
             FuncKeyKind::WasmToArrayTrampoline
             | FuncKeyKind::WasmToBuiltinTrampoline
+            | FuncKeyKind::SmallMemoryTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
             | FuncKeyKind::PulleyHostCall => {
                 assert_eq!(raw & FuncKey::MODULE_MASK, 0);
@@ -243,6 +248,10 @@ pub enum FuncKey {
     /// A trampoline from a Wasm-caller to the given builtin.
     WasmToBuiltinTrampoline(BuiltinFunctionIndex),
 
+    /// Same ABI and fallback builtin as `WasmToBuiltinTrampoline`, but only
+    /// called for pre-checked copies/fills within a single non-shared memory.
+    SmallMemoryTrampoline(BuiltinFunctionIndex),
+
     /// A Pulley-specific host call.
     PulleyHostCall(HostCall),
 
@@ -322,6 +331,10 @@ impl FuncKey {
                 let index = builtin.index();
                 (namespace, index)
             }
+            FuncKey::SmallMemoryTrampoline(builtin) => {
+                let namespace = FuncKeyKind::SmallMemoryTrampoline.into_raw();
+                (namespace, builtin.index())
+            }
             FuncKey::PatchableToBuiltinTrampoline(builtin) => {
                 let namespace = FuncKeyKind::PatchableToBuiltinTrampoline.into_raw();
                 let index = builtin.index();
@@ -387,7 +400,7 @@ impl FuncKey {
             FuncKey::DefinedWasmFunction(_, _) => Abi::Wasm,
             FuncKey::ArrayToWasmTrampoline(_, _) => Abi::Array,
             FuncKey::WasmToArrayTrampoline(_) => Abi::Wasm,
-            FuncKey::WasmToBuiltinTrampoline(_) => Abi::Wasm,
+            FuncKey::WasmToBuiltinTrampoline(_) | FuncKey::SmallMemoryTrampoline(_) => Abi::Wasm,
             FuncKey::PatchableToBuiltinTrampoline(_) => Abi::Patchable,
             FuncKey::PulleyHostCall(_) => Abi::Wasm,
             #[cfg(feature = "component-model")]
@@ -453,6 +466,10 @@ impl FuncKey {
                 assert_eq!(a & Self::MODULE_MASK, 0);
                 let builtin = BuiltinFunctionIndex::from_u32(b);
                 Self::WasmToBuiltinTrampoline(builtin)
+            }
+            FuncKeyKind::SmallMemoryTrampoline => {
+                assert_eq!(a & Self::MODULE_MASK, 0);
+                Self::SmallMemoryTrampoline(BuiltinFunctionIndex::from_u32(b))
             }
             FuncKeyKind::PatchableToBuiltinTrampoline => {
                 assert_eq!(a & Self::MODULE_MASK, 0);
@@ -588,6 +605,7 @@ impl FuncKey {
             | Self::ModuleStartup(..) => false,
             Self::WasmToArrayTrampoline(..)
             | Self::WasmToBuiltinTrampoline(..)
+            | Self::SmallMemoryTrampoline(..)
             | Self::PatchableToBuiltinTrampoline(..)
             | Self::PulleyHostCall(..) => true,
             #[cfg(feature = "component-model")]

@@ -103,6 +103,9 @@ define_tunables! {
         /// initial allocation at runtime.
         pub memory_may_move: bool,
 
+        /// Generate small linear-memory copy/fill fast paths in Cranelift trampolines.
+        pub cranelift_small_bulk_memory: bool,
+
         /// Whether or not linear memory allocations will have a guard region at the
         /// beginning of the allocation in addition to the end.
         pub guard_before_linear_memory: bool,
@@ -273,6 +276,7 @@ impl Tunables {
             operator_cost: OperatorCostStrategy::Default,
             epoch_interruption: false,
             memory_may_move: true,
+            cranelift_small_bulk_memory: false,
             guard_before_linear_memory: true,
             table_lazy_init: true,
             generate_address_map: true,

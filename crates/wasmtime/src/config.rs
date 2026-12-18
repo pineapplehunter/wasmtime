@@ -1608,6 +1608,20 @@ impl Config {
         unsafe { self.cranelift_flag_set("wasmtime_debug_checks", &enable.to_string()) }
     }
 
+    /// Enables a Cranelift fast path for small `memory.copy` and `memory.fill`
+    /// operations. Disabled by default.
+    ///
+    /// On x86-64 and AArch64, for modules with a single non-shared memory,
+    /// generated trampolines handle up to 256 bytes without entering the host.
+    /// Larger operations still call the usual runtime builtin. This does not
+    /// change bounds checks or existing inlining of constant-size copies.
+    ///
+    /// Use the same setting when precompiling and loading a module.
+    pub fn cranelift_small_bulk_memory(&mut self, enable: bool) -> &mut Self {
+        self.tunables.cranelift_small_bulk_memory = Some(enable);
+        self
+    }
+
     /// Configures the Cranelift code generator optimization level.
     ///
     /// When the Cranelift code generator is used you can configure the
