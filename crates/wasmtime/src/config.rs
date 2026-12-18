@@ -1608,18 +1608,26 @@ impl Config {
         unsafe { self.cranelift_flag_set("wasmtime_debug_checks", &enable.to_string()) }
     }
 
-    /// Enables a Cranelift fast path for small `memory.copy` and `memory.fill`
-    /// operations. Disabled by default.
+    /// Sets the experimental Cranelift byte limit for generated `memory.copy`
+    /// and `memory.fill` loops. Zero (the default) disables the loops.
     ///
-    /// On x86-64 and AArch64, for modules with a single non-shared memory,
-    /// generated trampolines handle up to 256 bytes without entering the host.
-    /// Larger operations still call the usual runtime builtin. This does not
-    /// change bounds checks or existing inlining of constant-size copies.
+    /// On supported 64-bit x86-64 and AArch64 vector targets, for modules
+    /// with one non-shared memory, a generated trampoline handles lengths up
+    /// to and including `bytes` without entering the host. Larger operations
+    /// use the usual runtime builtin. `u32::MAX` covers every memory32 length;
+    /// memory64 lengths above that still use the builtin.
     ///
-    /// Use the same setting when precompiling and loading a module.
-    pub fn cranelift_small_bulk_memory(&mut self, enable: bool) -> &mut Self {
-        self.tunables.cranelift_small_bulk_memory = Some(enable);
+    /// This does not change bounds checks or existing inlining of small
+    /// constant-size copies. Use the same limit when precompiling and loading.
+    pub fn cranelift_bulk_memory_inline_limit(&mut self, bytes: u32) -> &mut Self {
+        self.tunables.cranelift_bulk_memory_inline_limit = Some(bytes);
         self
+    }
+
+    /// Shorthand for [`Config::cranelift_bulk_memory_inline_limit`] with
+    /// 256 bytes when enabled and zero otherwise.
+    pub fn cranelift_small_bulk_memory(&mut self, enable: bool) -> &mut Self {
+        self.cranelift_bulk_memory_inline_limit(if enable { 256 } else { 0 })
     }
 
     /// Configures the Cranelift code generator optimization level.

@@ -390,7 +390,13 @@ impl Compiler {
             // This trampoline is never inlined. Its two pointers may alias,
             // and we don't know the identity of the caller's linear memory.
             let region = alias_regions.public_memory_region(builder.func);
-            small_memory_fast_path(&mut builder, region, builtin, &args);
+            small_memory_fast_path(
+                &mut builder,
+                region,
+                builtin,
+                &args,
+                self.tunables.cranelift_bulk_memory_inline_limit,
+            );
         }
 
         // Only save exit state when actually leaving Wasm.
@@ -500,6 +506,7 @@ fn small_memory_fast_path(
     region: ir::AliasRegion,
     builtin: BuiltinFunctionIndex,
     args: &[Value],
+    limit: u32,
 ) {
     use ir::types::{I8, I8X16, I64};
     let [_, dst, src_or_val, len] = *args else {
@@ -507,7 +514,9 @@ fn small_memory_fast_path(
     };
     let fast = b.create_block();
     let slow = b.create_block();
-    let large = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, 256);
+    let large = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(limit));
     b.ins().brif(large, slow, &[], fast, &[]);
     b.seal_block(slow);
     b.seal_block(fast);

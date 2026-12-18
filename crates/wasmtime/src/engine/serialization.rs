@@ -36,7 +36,8 @@ use object::{
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, obj};
 
-const VERSION: u8 = 0;
+// Postcard would otherwise decode the old small-bulk flag `true` as a 1-byte limit.
+const VERSION: u8 = 1;
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
 /// `engine` provided.
@@ -304,7 +305,7 @@ impl Metadata<'_> {
             ref operator_cost,
             epoch_interruption,
             memory_may_move,
-            cranelift_small_bulk_memory,
+            cranelift_bulk_memory_inline_limit,
             guard_before_linear_memory,
             table_lazy_init,
             relaxed_simd_deterministic,
@@ -383,10 +384,10 @@ impl Metadata<'_> {
             "epoch interruption",
         )?;
         Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
-        Self::check_bool(
-            cranelift_small_bulk_memory,
-            other.cranelift_small_bulk_memory,
-            "Cranelift small bulk memory",
+        Self::check_int(
+            cranelift_bulk_memory_inline_limit,
+            other.cranelift_bulk_memory_inline_limit,
+            "Cranelift bulk memory inline limit",
         )?;
         Self::check_bool(
             guard_before_linear_memory,

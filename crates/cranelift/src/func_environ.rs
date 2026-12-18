@@ -3952,7 +3952,7 @@ impl FuncEnvironment<'_> {
         // In particular, memory.init, tables and GC arrays share the host
         // builtins, but must keep their ordinary trampolines.
         use target_lexicon::Architecture;
-        let small = self.tunables.cranelift_small_bulk_memory
+        let small = self.tunables.cranelift_bulk_memory_inline_limit != 0
             && self.module.memories.len() == 1
             && !self.module.memories[MemoryIndex::from_u32(0)].shared
             && matches!(
