@@ -336,6 +336,38 @@ impl Module {
             .compile_module()
     }
 
+    /// Compiles a binary as in [`Module::from_binary`] and describes its static
+    /// function table, without instantiating it or running any guest code.
+    ///
+    /// Requires lazy table initialization, one fixed private Wasm32 `funcref`
+    /// table, and at least one precomputed function from active function-index
+    /// segments. Imports, start, data segments and generated startup are not
+    /// supported. The accepted features are MVP plus mutable globals, sign
+    /// extension, saturating conversions, multi-value, SIMD and memory.copy/fill.
+    /// In particular, no table mutation, growth or reference instructions are
+    /// allowed, even in unreachable code. The engine's own limits still apply.
+    ///
+    /// This adds a validation pass on the original binary. The plan describes
+    /// this compilation; it is neither an instance nor a portable executable.
+    /// Ordinary instantiation and `call_indirect` behavior
+    /// are unchanged, including lazy initialization and signature checks.
+    #[cfg(any(has_cranelift, feature = "winch"))]
+    pub fn from_binary_with_static_table(
+        engine: &Engine,
+        binary: &[u8],
+    ) -> Result<(Module, StaticTablePlan)> {
+        ensure!(
+            engine.tunables().table_lazy_init,
+            "static table requires lazy table initialization"
+        );
+        // The compiled module alone no longer records, for example, table.set
+        // instructions or declared elements. Check the same bytes we compile.
+        StaticTablePlan::validate(binary)?;
+        let module = Self::from_binary(engine, binary)?;
+        let plan = StaticTablePlan::new(&module)?;
+        Ok((module, plan))
+    }
+
     /// Creates a new WebAssembly `Module` from the contents of the given `file`
     /// on disk, but with assumptions that the file is from a trusted source.
     /// The file should be a binary- or text-format WebAssembly module, or a
@@ -1123,6 +1155,26 @@ impl Module {
         })
     }
 
+    /// The byte offset in [`Module::text`] of a local function export's
+    /// array-to-Wasm trampoline. Returns `None` for missing, non-function or
+    /// imported exports, or if there is no such compiled entry. An offset does
+    /// not by itself authorize a call or describe a standalone calling ABI.
+    pub fn array_call_offset(&self, name: &str) -> Option<u32> {
+        let EntityIndex::Function(index) = self.get_export_index(name)?.entity else {
+            return None;
+        };
+        let module = self.env_module();
+        let def = module.defined_func_index(index)?;
+        self.checked_entry_offset(FuncKey::ArrayToWasmTrampoline(module.module_index, def))
+    }
+
+    fn checked_entry_offset(&self, key: FuncKey) -> Option<u32> {
+        let loc = self.index().func_loc(key)?;
+        let end = loc.start.checked_add(loc.length)?;
+        self.text().get(loc.start as usize..end as usize)?;
+        Some(loc.start)
+    }
+
     pub(crate) fn id(&self) -> CompiledModuleId {
         self.inner.module.unique_id()
     }
@@ -1218,6 +1270,376 @@ impl Module {
 
     pub(crate) fn index(&self) -> &Arc<CompiledFunctionsTable> {
         &self.inner.module.index()
+    }
+}
+
+/// Initial contents of one private table, bound to the compiled [`Module`].
+/// Contains only indices, offsets, and plan-local signature identities, not
+/// runtime references. It is neither a Store snapshot nor a wire format.
+#[derive(Debug)]
+pub struct StaticTablePlan {
+    module: CompiledModuleId,
+    type_ids: TryVec<u32>,
+    length: u32,
+    image: TryVec<Option<StaticTableFunction>>,
+}
+
+/// A non-null slot in a [`StaticTablePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticTableFunction {
+    /// Function index in the original module.
+    pub index: u32,
+    /// Canonical signature identity, in the same domain as [`StaticTablePlan::type_ids`].
+    pub type_id: u32,
+    /// Byte offset of the Wasm-call entry in [`Module::text`].
+    pub wasm_call_offset: u32,
+    /// Byte offset of the array-to-Wasm trampoline in [`Module::text`].
+    pub array_call_offset: u32,
+}
+
+impl StaticTablePlan {
+    /// Whether this plan was made for `module` or a clone of it. An independent
+    /// compilation or deserialization of the same bytes is not a match. This
+    /// process-local check cannot authenticate data transferred across processes.
+    pub fn is_for(&self, module: &Module) -> bool {
+        self.module == module.id()
+    }
+
+    /// Caller signature identities in compiled module-interned type order,
+    /// **not** Wasm type-section order. Equal canonical types have equal IDs.
+    /// These are local equality classes, not engine registry IDs. A runtime
+    /// must resolve caller and callee identities together in its own context.
+    pub fn type_ids(&self) -> &[u32] {
+        &self.type_ids
+    }
+
+    /// All slots in table-index order, including interior and trailing nulls.
+    /// Check the iterator's length against allocation limits before collecting it.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = Option<StaticTableFunction>> + '_ {
+        // The image can be much shorter than the table. Don't allocate the tail.
+        (0..self.length).map(|i| self.image.get(i as usize).copied().flatten())
+    }
+
+    #[cfg(any(has_cranelift, feature = "winch"))]
+    fn validate(binary: &[u8]) -> Result<()> {
+        use wasmparser::{Payload, WasmFeatures};
+        let features = WasmFeatures::FLOATS
+            | WasmFeatures::MUTABLE_GLOBAL
+            | WasmFeatures::SIGN_EXTENSION
+            | WasmFeatures::SATURATING_FLOAT_TO_INT
+            | WasmFeatures::MULTI_VALUE
+            | WasmFeatures::SIMD
+            // Accept a padded LEB for table zero without enabling reference types.
+            | WasmFeatures::CALL_INDIRECT_OVERLONG
+            | WasmFeatures::BULK_MEMORY_OPT;
+        let mut validator = Validator::new_with_features(features);
+        let mut parser = Parser::new(0);
+        parser.set_features(features);
+        let mut allocs = Default::default();
+        for payload in parser.parse_all(binary) {
+            let payload = payload?;
+            match &payload {
+                Payload::ImportSection(s) if s.count() != 0 => {
+                    bail!("static table does not support imports")
+                }
+                Payload::StartSection { .. } => bail!("static table does not support start"),
+                Payload::DataSection(s) if s.count() != 0 => {
+                    bail!("static table does not support data segments")
+                }
+                _ => {}
+            }
+            if let ValidPayload::Func(func, body) = validator.payload(&payload)? {
+                let mut func = func.into_validator(allocs);
+                func.validate(&body)?;
+                allocs = func.into_allocations();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(has_cranelift, feature = "winch"))]
+    fn new(module: &Module) -> Result<Self> {
+        use wasmtime_environ::{IndexType, TableIndex, WasmRefType, packed_option::ReservedValue};
+        let env = module.env_module();
+        let [table] = env.tables.as_values_slice() else {
+            bail!("expected one local table");
+        };
+        ensure!(
+            !env.is_exported_table(TableIndex::from_u32(0)),
+            "table must not be exported"
+        );
+        ensure!(
+            table.idx_type == IndexType::I32 && table.ref_type == WasmRefType::FUNCREF,
+            "expected a Wasm32 funcref table"
+        );
+        ensure!(
+            table.limits.max == Some(table.limits.min),
+            "table must have fixed size"
+        );
+        let length = u32::try_from(table.limits.min)?;
+        // An image may be only a prefix of the active segments when an
+        // initializer can trap. Never accept that prefix as a complete plan.
+        ensure!(
+            env.startup.is_none(),
+            "table initialization requires generated startup"
+        );
+        let [indices] = env.table_initialization.as_values_slice() else {
+            bail!("missing local table image");
+        };
+        ensure!(
+            indices.len() <= length as usize && indices.iter().any(|i| !i.is_reserved_value()),
+            "expected a precomputed table image with at least one function in bounds"
+        );
+
+        // Use the exact map that backs ModuleRuntimeInfo::type_ids. Number its
+        // canonical equivalence classes locally rather than leaking engine IDs.
+        let mut classes = TryIndexMap::new();
+        let mut type_ids = TryVec::new();
+        for &ty in module.engine_code().signatures().as_module_map().values() {
+            let (id, _) = classes.insert_full(ty, ())?;
+            type_ids.push(u32::try_from(id)?)?;
+        }
+        let mut image = TryVec::with_capacity(indices.len())?;
+        for &index in indices {
+            if index.is_reserved_value() {
+                image.push(None)?;
+                continue;
+            }
+            let func = env.functions.get(index).context("invalid table function")?;
+            let def = env
+                .defined_func_index(index)
+                .context("imported table function")?;
+            let ty = func
+                .signature
+                .as_engine_type_index()
+                .context("uncanonicalized table signature")?;
+            let id = classes
+                .get_index_of(&ty)
+                .context("unknown table signature")?;
+            let wasm = FuncKey::DefinedWasmFunction(env.module_index, def);
+            let array = FuncKey::ArrayToWasmTrampoline(env.module_index, def);
+            image.push(Some(StaticTableFunction {
+                index: index.as_u32(),
+                type_id: u32::try_from(id)?,
+                wasm_call_offset: module
+                    .checked_entry_offset(wasm)
+                    .context("missing Wasm entry")?,
+                array_call_offset: module
+                    .checked_entry_offset(array)
+                    .context("missing array trampoline")?,
+            }))?;
+        }
+        Ok(Self {
+            module: module.id(),
+            type_ids,
+            length,
+            image,
+        })
+    }
+}
+
+/// Experimental, internal initialization data for one child address space.
+/// Not a complete instance, a Store snapshot, or a portable/wire format.
+#[doc(hidden)]
+pub struct StaticTableImage {
+    bytes: TryVec<u8>,
+    vmctx: [(u32, [u8; size_of::<usize>()]); 3],
+}
+
+impl StaticTableImage {
+    /// Copy to the start of the specified image range, then protect read-only.
+    /// Contains only table slots, local VMFuncRefs and caller signature IDs.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// VMContext-relative byte offsets and initialized bytes for just the
+    /// table base, element count and type IDs pointer. Copy before first use;
+    /// all other VMContext fields remain the embedding's responsibility.
+    pub fn vmctx_fields(&self) -> impl ExactSizeIterator<Item = (u32, &[u8])> {
+        self.vmctx.iter().map(|(off, word)| (*off, &word[..]))
+    }
+}
+
+struct StaticTableLayout {
+    image: core::alloc::Layout,
+    refs: TryIndexMap<u32, usize>,
+    types: usize,
+}
+
+impl StaticTablePlan {
+    fn image_layout(&self) -> Result<StaticTableLayout> {
+        use crate::runtime::vm::VMFuncRef;
+        use core::alloc::Layout;
+
+        ensure!(self.length <= 4096, "too many static table slots");
+        ensure!(self.type_ids.len() <= 4096, "too many static table types");
+        let mut image = Layout::array::<usize>(self.length as usize)?;
+        // Share a single aligned record for all occurrences of a function.
+        let mut refs = TryIndexMap::new();
+        for f in self.entries().flatten() {
+            if !refs.contains_key(&f.index) {
+                let (next, offset) = image.extend(Layout::new::<VMFuncRef>())?;
+                refs.insert(f.index, offset)?;
+                image = next;
+            }
+        }
+        let (image, types) =
+            image.extend(Layout::array::<VMSharedTypeIndex>(self.type_ids.len())?)?;
+        ensure!(image.size() <= 192 * 1024, "static table image too large");
+        Ok(StaticTableLayout { image, refs, types })
+    }
+
+    /// Exact read-only byte count for [`Self::materialize`], before page rounding.
+    #[doc(hidden)]
+    pub fn image_size(&self) -> Result<usize> {
+        Ok(self.image_layout()?.image.size())
+    }
+
+    /// Experimental internal API for an isolated child of the same native
+    /// target. The three non-overlapping ranges describe the child's mapping
+    /// of this exact [`Module::text`], its VMContext and separate table image,
+    /// respectively. Each starts at its object's base (4 KiB aligned for
+    /// text, 16 bytes for VMContext, pointer-aligned for the image). The
+    /// whole module's VMContext must fit, including any unused fields.
+    ///
+    /// Only computes bytes; does not dereference addresses, verify mappings,
+    /// transfer authority or publish code. Bind these ranges to trusted child
+    /// allocations and this exact compilation before use. Plan-local type IDs
+    /// are valid only within this closed module, never in a Wasmtime Store.
+    /// The limits are 4096 slots, 4096 interned types and 192 KiB of image.
+    #[doc(hidden)]
+    pub fn materialize(
+        &self,
+        module: &Module,
+        text: Range<usize>,
+        vmctx: Range<usize>,
+        image: Range<usize>,
+    ) -> Result<StaticTableImage> {
+        use crate::runtime::vm::{VMContext, VMFuncRef};
+        use wasmtime_environ::{FUNCREF_INIT_BIT, FUNCREF_MASK, PtrSize};
+
+        ensure!(self.is_for(module), "static table module mismatch");
+        ensure!(
+            cfg!(all(
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) && module.engine().target() == target_lexicon::Triple::host(),
+            "unsupported static table target"
+        );
+        let layout = self.image_layout()?;
+        let offsets = module.offsets();
+        let vmctx_size = offsets.size_of_vmctx() as usize;
+        for (range, size, align) in [
+            // As in CodeMemory::custom_publish, AArch64's ADRP relocations
+            // require a 4 KiB text base. Require it on both supported targets.
+            (&text, module.text().len(), 4096),
+            (&vmctx, vmctx_size, align_of::<VMContext>()),
+            (&image, layout.image.size(), layout.image.align()),
+        ] {
+            ensure!(
+                range.start != 0
+                    && range.start.is_multiple_of(align)
+                    && range
+                        .start
+                        .checked_add(size)
+                        .is_some_and(|end| end <= range.end),
+                "invalid or short static table mapping"
+            );
+        }
+        for (a, b) in [(&text, &vmctx), (&text, &image), (&vmctx, &image)] {
+            ensure!(
+                a.end <= b.start || b.end <= a.start,
+                "overlapping static table mappings"
+            );
+        }
+
+        // The constructor checked each whole function span in this module.
+        // Only the child's text base changes, never the entry offset.
+        let code = |offset: u32| -> Result<usize> {
+            let offset = offset as usize;
+            ensure!(
+                offset < module.text().len()
+                    && (!cfg!(target_arch = "aarch64") || offset.is_multiple_of(4)),
+                "invalid static table code entry"
+            );
+            Ok(text.start + offset)
+        };
+        let mut bytes = TryVec::new();
+        bytes.resize(layout.image.size(), 0u8)?;
+        // Both sides of call_indirect compare the same canonical classes.
+        // The restricted validator only admits final function types.
+        for (dst, id) in bytes[layout.types..]
+            .chunks_exact_mut(size_of::<u32>())
+            .zip(self.type_ids())
+        {
+            dst.copy_from_slice(&id.to_ne_bytes());
+        }
+
+        let fields = offsets.ptr.vm_func_ref();
+        for (i, slot) in self.entries().enumerate() {
+            let addr = if let Some(f) = slot {
+                let off = *layout
+                    .refs
+                    .get(&f.index)
+                    .context("missing static function")?;
+                let record = &mut bytes[off..off + size_of::<VMFuncRef>()];
+                let mut put = |offset: u8, value: &[u8]| -> Result<()> {
+                    let start = usize::from(offset);
+                    ensure!(
+                        start.is_multiple_of(value.len()),
+                        "unaligned VMFuncRef field"
+                    );
+                    record
+                        .get_mut(start..start + value.len())
+                        .context("invalid VMFuncRef field")?
+                        .copy_from_slice(value);
+                    Ok(())
+                };
+                put(
+                    fields.array_call(),
+                    &code(f.array_call_offset)?.to_ne_bytes(),
+                )?;
+                put(fields.wasm_call(), &code(f.wasm_call_offset)?.to_ne_bytes())?;
+                put(fields.type_index(), &f.type_id.to_ne_bytes())?;
+                put(fields.vmctx(), &vmctx.start.to_ne_bytes())?;
+                image.start + off
+            } else {
+                0
+            };
+            // Cranelift tests the raw word before masking off the init bit.
+            // A resolved null is therefore nonzero and never takes the lazy path.
+            ensure!(addr & FUNCREF_MASK == addr, "unaligned static function");
+            let start = i * size_of::<usize>();
+            bytes[start..start + size_of::<usize>()]
+                .copy_from_slice(&(addr | FUNCREF_INIT_BIT).to_ne_bytes());
+        }
+
+        let table = offsets.tables().begin() as usize;
+        let def = offsets.ptr.vm_table_definition();
+        let field = |start: usize, value: usize| -> Result<_> {
+            ensure!(
+                start.is_multiple_of(align_of::<usize>())
+                    && start + size_of::<usize>() <= vmctx_size,
+                "invalid static table VMContext field"
+            );
+            Ok((u32::try_from(start)?, value.to_ne_bytes()))
+        };
+        Ok(StaticTableImage {
+            bytes,
+            vmctx: [
+                field(table + usize::from(def.base()), image.start)?,
+                field(
+                    table + usize::from(def.current_elements()),
+                    self.length as usize,
+                )?,
+                field(
+                    usize::from(offsets.ptr.vmctx().type_ids()),
+                    image.start + layout.types,
+                )?,
+            ],
+        })
     }
 }
 
